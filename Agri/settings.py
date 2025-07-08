@@ -83,6 +83,7 @@ MIDDLEWARE = ['corsheaders.middleware.CorsMiddleware'] + MIDDLEWARE
 
 CORS_ALLOWED_ORIGINS = [
     'https://ecommerce-db72.onrender.com',
+    'https://e-agri-traders.onrender.com',
 ]
 
 
