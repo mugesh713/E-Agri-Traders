@@ -7,15 +7,20 @@ from django.template.loader import render_to_string
 from django.conf import settings
 import datetime
 import json
+import logging
 from urllib.parse import quote
 from carts.models import CartItem
 from store.models import Product
 from .forms import OrderForm
 from .models import Order, Payment, OrderProduct
 
+# Initialize logger
+logger = logging.getLogger(__name__)
+
 # WhatsApp Configuration
 ADMIN_WHATSAPP_NUMBER = getattr(settings, 'ADMIN_WHATSAPP_NUMBER', '916381623023')
 ADMIN_EMAIL = getattr(settings, 'ADMIN_EMAIL', 'eagritraders2025@gmail.com')
+
 @csrf_exempt
 def whatsapp_payment(request):
     if request.method == 'POST':
@@ -122,7 +127,7 @@ def whatsapp_payment(request):
 
             encoded_message = quote(whatsapp_message)
 
-# Create WhatsApp link (for normal app instead of web)
+            # Create WhatsApp link (for normal app instead of web)
             whatsapp_url = f"https://wa.me/{ADMIN_WHATSAPP_NUMBER}?text={encoded_message}"
             
             # First verify WhatsApp message can be sent
@@ -177,16 +182,11 @@ def whatsapp_payment(request):
                     # Send email
                     email.send(fail_silently=False)
                     email_sent = True
-                    print("=== Email sent successfully after WhatsApp message ===")
+                    logger.info("Email sent successfully after WhatsApp message")
                     
                 except Exception as e:
                     email_error = str(e)
-                    print(f"\n=== EMAIL SENDING FAILED ===")
-                    print(f"Error: {email_error}")
-                    import traceback
-                    traceback.print_exc()
-            else:
-                email_error = "WhatsApp message not sent, skipping email"
+                    logger.error(f"Email sending failed: {email_error}")
 
             response_data = {
                 'status': 'success',
@@ -203,11 +203,7 @@ def whatsapp_payment(request):
             return JsonResponse(response_data)
 
         except Exception as e:
-            print("\n=== SERVER ERROR ===")
-            import traceback
-            traceback.print_exc()
-            print(f"Error: {str(e)}")
-            print("====================")
+            logger.error(f"Server error: {str(e)}", exc_info=True)
             return JsonResponse({
                 'status': 'error',
                 'message': f'Server error: {str(e)}'
@@ -302,65 +298,108 @@ def order_complete(request):
         return redirect('home')
 
 def cancel_order(request, order_id):
-    if request.method == 'POST':
+    if request.method != 'POST':
+        messages.error(request, 'Invalid request method')
+        return redirect('my_orders')
+
+    try:
         order = get_object_or_404(Order, id=order_id, user=request.user)
-        reason = request.POST.get('reason', 'No reason provided')
         
-        if order.status != 'Cancelled':
-            order.status = 'Cancelled'
-            order.order_note = f"{order.order_note or ''}\nCancellation Reason: {reason}"
-            order.save()
-            
-            # Create WhatsApp cancellation message
+        # Check if order can be cancelled (with proper error handling)
+        if hasattr(order, 'can_be_cancelled') and not order.can_be_cancelled():
+            messages.error(request, 'This order cannot be cancelled at this stage')
+            return redirect('order_detail', order_number=order.order_number)
+        
+        if order.status == 'Cancelled':
+            messages.warning(request, 'This order is already cancelled.')
+            return redirect('order_detail', order_number=order.order_number)
+
+        reason = request.POST.get('reason', 'No reason provided').strip()
+        
+        # Update order status
+        order.status = 'Cancelled'
+        order.is_cancelled = True
+        order.cancellation_reason = reason
+        order.save()
+        
+        # Prepare notification data
+        notification_data = {
+            'order_number': order.order_number,
+            'customer_name': order.full_name(),
+            'phone': order.phone,
+            'email': order.email,
+            'total': f"₹{order.order_total:.2f}",
+            'date': order.created_at.strftime('%d %b %Y %I:%M %p'),
+            'reason': reason,
+        }
+
+        # Send WhatsApp notification to admin
+        try:
             whatsapp_message = f"""
 ❌ *ORDER CANCELLATION* ❌
 --------------------------------
-*Order #:* {order.order_number}
-*Customer:* {order.full_name()}
-*Phone:* {order.phone}
-*Email:* {order.email}
-*Total:* ₹{order.order_total:.2f}
-*Date:* {order.created_at.strftime('%d %b %Y %I:%M %p')}
+*Order #:* {notification_data['order_number']}
+*Customer:* {notification_data['customer_name']}
+*Phone:* {notification_data['phone']}
+*Email:* {notification_data['email']}
+*Total:* {notification_data['total']}
+*Date:* {notification_data['date']}
 --------------------------------
 *REASON:*
-{reason}
+{notification_data['reason']}
 """
-
-            # URL encode the message
             encoded_message = quote(whatsapp_message)
+            whatsapp_url = f"https://web.whatsapp.com/send?phone={settings.ADMIN_WHATSAPP_NUMBER}&text={encoded_message}"
             
-            # Create WhatsApp Web link
-            whatsapp_url = f"https://web.whatsapp.com/send?phone={ADMIN_WHATSAPP_NUMBER}&text={encoded_message}"
+            logger.info(f"WhatsApp cancellation notification ready: {whatsapp_url}")
             
-            # Send cancellation email to customer
-            try:
-                email_subject = f'Order Cancellation #{order.order_number}'
-                email_body = f"""
-Dear {order.full_name()},
+        except Exception as e:
+            logger.error(f"Failed to prepare WhatsApp notification: {str(e)}")
 
-Your order #{order.order_number} has been cancelled as per your request.
+        # Send cancellation email to customer
+        try:
+            email_subject = f'Order Cancellation #{order.order_number}'
+            email_body = f"""
+Dear {notification_data['customer_name']},
 
-Cancellation Reason: {reason}
+Your order #{notification_data['order_number']} has been cancelled as per your request.
 
-If you didn't request this cancellation or need any assistance, please contact us at {ADMIN_EMAIL} or +91 {ADMIN_WHATSAPP_NUMBER}.
+*Cancellation Reason:*
+{notification_data['reason']}
+
+Order Total: {notification_data['total']}
+Date: {notification_data['date']}
+
+If you didn't request this cancellation or need any assistance, please contact us at:
+Email: {settings.ADMIN_EMAIL}
+WhatsApp: {settings.ADMIN_WHATSAPP_NUMBER}
+
+We're sorry to see you go. If there was anything we could have done better, please let us know.
 
 Thank you,
-Agri Traders Team
+{settings.STORE_NAME} Team
+{settings.STORE_URL}
 """
-                email = EmailMessage(
-                    email_subject,
-                    email_body,
-                    settings.DEFAULT_FROM_EMAIL,
-                    [order.email],
-                    reply_to=[ADMIN_EMAIL]
-                )
-                email.send()
-            except Exception as e:
-                print(f"Cancellation email error: {str(e)}")
-            
-            messages.success(request, f'Order #{order.order_number} has been cancelled.')
-            messages.info(request, 'Please inform the admin about your cancellation via WhatsApp.')
-        else:
-            messages.warning(request, 'This order is already cancelled.')
-            
-    return redirect('my_orders')
+            email = EmailMessage(
+                email_subject,
+                email_body,
+                settings.DEFAULT_FROM_EMAIL,
+                [order.email],
+                reply_to=[settings.ADMIN_EMAIL],
+                headers={'Message-ID': f'cancel-{order.order_number}'},
+            )
+            email.send()
+            logger.info(f"Cancellation email sent for order #{order.order_number}")
+        except Exception as e:
+            logger.error(f"Failed to send cancellation email: {str(e)}")
+            messages.warning(request, 'Order was cancelled but we could not send confirmation email.')
+
+        messages.success(request, f'Order #{order.order_number} has been cancelled successfully.')
+        messages.info(request, f'You can contact us at WhatsApp: {settings.ADMIN_WHATSAPP_NUMBER} for any queries.')
+
+        return redirect('order_detail', order_number=order.order_number)
+
+    except Exception as e:
+        logger.error(f"Error cancelling order {order_id}: {str(e)}", exc_info=True)
+        
+        return redirect('my_orders')
